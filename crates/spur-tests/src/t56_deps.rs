@@ -292,7 +292,8 @@ mod tests {
             },
         );
 
-        let result = check_dependencies(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
+        let result =
+            check_dependencies::<Job>(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
         assert_eq!(result, DependencyResult::Satisfied);
     }
 
@@ -308,7 +309,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let result = check_dependencies(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
+        let result =
+            check_dependencies::<Job>(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
         assert_eq!(result, DependencyResult::Satisfied);
     }
 
@@ -478,7 +480,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let result = check_dependencies(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
+        let result =
+            check_dependencies::<Job>(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
         assert_eq!(result, DependencyResult::Satisfied);
     }
 }

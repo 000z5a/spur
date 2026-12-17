@@ -24,6 +24,7 @@ use spur_core::accounting::{
 use spur_core::burst_buffer::BbStageState;
 use spur_core::config::{EnforcePartLimits, HealthCheck, NodeInventory, SlurmConfig};
 use spur_core::core_layout::{CoreLayout, NodeCoreSettings};
+use spur_core::dependency::DependencyResult;
 use spur_core::end_reason::{Actor, CancelProvenance, LastRequeue, NodeFailure};
 use spur_core::job::{
     effective_gpus, effective_memory_mb, Job, JobId, JobSpec, JobState, NodeCompleteError,
@@ -59,6 +60,8 @@ use crate::pmix_dispatch;
 use crate::raft::{ClientResponse, JobFinalized, SpurRaft, StateMachineApply};
 use crate::sched_stats::SchedStatsCollector;
 
+mod dependency_index;
+use dependency_index::DependencyIndex;
 mod limit_admission;
 pub(crate) use limit_admission::LimitAdmission;
 use limit_admission::{Eviction, PassUsage};
@@ -6830,26 +6833,12 @@ impl ClusterManager {
             });
         }
 
-        let get_job = |id: JobId| -> Option<Job> { jobs.get(&id).cloned() };
-        let get_array_tasks = |id: JobId| -> Vec<Job> {
-            jobs.values()
-                .filter(|j| j.spec.array_job_id == Some(id))
-                .cloned()
-                .collect()
-        };
-        let get_jobs_by_name_user = |name: &str, user: &str| -> Vec<Job> {
-            jobs.values()
-                .filter(|j| j.spec.name == name && j.spec.user == user)
-                .cloned()
-                .collect()
-        };
-
+        let dependencies = DependencyIndex::new(&jobs);
         retain_unblocked(&mut candidates, &mut reason_updates, |job| {
             if job.spec.dependency.is_empty() {
                 return None;
             }
-            use spur_core::dependency::{check_dependencies, DependencyResult};
-            match check_dependencies(job, &get_job, &get_array_tasks, &get_jobs_by_name_user) {
+            match dependencies.check(job) {
                 DependencyResult::Satisfied => None,
                 DependencyResult::Waiting | DependencyResult::Failed => {
                     Some(PendingReason::Dependency)
@@ -7460,26 +7449,12 @@ impl ClusterManager {
     /// the write lock `pending_jobs()` cannot. Closes the silent-deadlock gap
     /// where a `Failed` dependency left the job PENDING forever.
     pub fn cancel_unsatisfiable_dependency_jobs(&self) -> Vec<JobId> {
-        use spur_core::dependency::{check_dependencies, DependencyResult};
         use spur_core::job::PendingReason;
 
         // Snapshot under a read lock to evaluate dependencies.
         let (to_cancel, to_wait): (Vec<JobId>, Vec<JobId>) = {
             let jobs = self.jobs.read();
-            let get_job = |id: JobId| -> Option<Job> { jobs.get(&id).cloned() };
-            let get_array_tasks = |id: JobId| -> Vec<Job> {
-                jobs.values()
-                    .filter(|j| j.spec.array_job_id == Some(id))
-                    .cloned()
-                    .collect()
-            };
-            let get_jobs_by_name_user = |name: &str, user: &str| -> Vec<Job> {
-                jobs.values()
-                    .filter(|j| j.spec.name == name && j.spec.user == user)
-                    .cloned()
-                    .collect()
-            };
-
+            let dependencies = DependencyIndex::new(&jobs);
             let mut cancel = Vec::new();
             let mut wait = Vec::new();
             for job in jobs.values() {
@@ -7489,7 +7464,7 @@ impl ClusterManager {
                 {
                     continue;
                 }
-                match check_dependencies(job, &get_job, &get_array_tasks, &get_jobs_by_name_user) {
+                match dependencies.check(job) {
                     DependencyResult::Failed => cancel.push(job.job_id),
                     DependencyResult::Waiting => wait.push(job.job_id),
                     DependencyResult::Satisfied => {}

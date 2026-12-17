@@ -7,6 +7,8 @@
 //! singleton. Multiple dependencies separated by commas; multiple targets of
 //! the same type separated by colons (e.g. `afterok:100:200`).
 
+use std::borrow::Borrow;
+
 use crate::array::aggregate_array_state;
 use crate::job::{Job, JobId, JobState};
 
@@ -156,13 +158,13 @@ pub fn parse_dependencies(specs: &[String]) -> Vec<Dependency> {
 /// `None` if the target is unknown. Otherwise `Some(state)`: the scalar state,
 /// or the array aggregate — an unfinished array reports the non-terminal
 /// sentinel `JobState::Running` so callers treat it as still-waiting.
-fn resolve_target_state(
+fn resolve_target_state<J: Borrow<Job>>(
     dep_id: JobId,
-    get_job: &dyn Fn(JobId) -> Option<Job>,
-    get_array_tasks: &dyn Fn(JobId) -> Vec<Job>,
+    get_job: &dyn Fn(JobId) -> Option<J>,
+    get_array_tasks: &dyn Fn(JobId) -> Vec<J>,
 ) -> Option<JobState> {
     if let Some(job) = get_job(dep_id) {
-        return Some(job.state);
+        return Some(job.borrow().state);
     }
     let tasks = get_array_tasks(dep_id);
     if tasks.is_empty() {
@@ -170,7 +172,7 @@ fn resolve_target_state(
     }
     // Array parent: aggregate; unfinished -> Running sentinel (see doc).
     Some(
-        aggregate_array_state(&tasks.iter().map(|t| t.state).collect::<Vec<_>>())
+        aggregate_array_state(&tasks.iter().map(|t| t.borrow().state).collect::<Vec<_>>())
             .unwrap_or(JobState::Running),
     )
 }
@@ -180,11 +182,14 @@ fn resolve_target_state(
 /// `get_array_tasks(id)` returns all task jobs whose `array_job_id == id`
 /// (empty for non-array ids). This lets the resolver aggregate over array
 /// parents and implement `aftercorr` per-task correspondence.
-pub fn check_dependencies(
+///
+/// The lookups may hand out borrowed jobs: a `Job` carries its script and
+/// environment, so a caller checking many jobs should not clone each match.
+pub fn check_dependencies<J: Borrow<Job>>(
     job: &Job,
-    get_job: &dyn Fn(JobId) -> Option<Job>,
-    get_array_tasks: &dyn Fn(JobId) -> Vec<Job>,
-    get_jobs_by_name_user: &dyn Fn(&str, &str) -> Vec<Job>,
+    get_job: &dyn Fn(JobId) -> Option<J>,
+    get_array_tasks: &dyn Fn(JobId) -> Vec<J>,
+    get_jobs_by_name_user: &dyn Fn(&str, &str) -> Vec<J>,
 ) -> DependencyResult {
     let deps = parse_dependencies(&job.spec.dependency);
     if deps.is_empty() {
@@ -198,12 +203,14 @@ pub fn check_dependencies(
                 delay_minutes,
             } => {
                 // Earliest start across the target (array parent: earliest task).
-                let start = get_job(*dep_id).and_then(|j| j.start_time).or_else(|| {
-                    get_array_tasks(*dep_id)
-                        .iter()
-                        .filter_map(|t| t.start_time)
-                        .min()
-                });
+                let start = get_job(*dep_id)
+                    .and_then(|j| j.borrow().start_time)
+                    .or_else(|| {
+                        get_array_tasks(*dep_id)
+                            .iter()
+                            .filter_map(|t| t.borrow().start_time)
+                            .min()
+                    });
                 match start {
                     Some(start) => {
                         let eligible = start + chrono::Duration::minutes(*delay_minutes as i64);
@@ -271,7 +278,11 @@ pub fn check_dependencies(
                                 None => return DependencyResult::Failed,
                             }
                         } else {
-                            match tasks.iter().find(|t| t.spec.array_task_id == Some(task_n)) {
+                            let parent = tasks
+                                .iter()
+                                .map(Borrow::borrow)
+                                .find(|t: &&Job| t.spec.array_task_id == Some(task_n));
+                            match parent {
                                 Some(t) => match t.state {
                                     JobState::Completed => {}
                                     s if s.is_terminal() => return DependencyResult::Failed,
@@ -296,7 +307,7 @@ pub fn check_dependencies(
             }
             Dependency::Singleton => {
                 let matching = get_jobs_by_name_user(&job.spec.name, &job.spec.user);
-                let has_active = matching.iter().any(|j| {
+                let has_active = matching.iter().map(Borrow::borrow).any(|j: &Job| {
                     j.job_id != job.job_id
                         && (j.state == JobState::Running
                             || j.state == JobState::Pending
@@ -464,7 +475,8 @@ mod tests {
             },
         );
 
-        let result = check_dependencies(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
+        let result =
+            check_dependencies::<Job>(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
         assert_eq!(result, DependencyResult::Satisfied);
     }
 
@@ -766,7 +778,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let result = check_dependencies(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
+        let result =
+            check_dependencies::<Job>(&job, &|_| None, &|_| Vec::new(), &|_, _| Vec::new());
         assert_eq!(result, DependencyResult::Satisfied);
     }
 
